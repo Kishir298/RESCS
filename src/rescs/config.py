@@ -55,6 +55,15 @@ class Settings(BaseSettings):
     # Payloads at/above this size stream instead of buffering fully in memory.
     streaming_threshold_bytes: int = 8388608
 
+    # Account storage budget (bytes). The quota policy takes the budget,
+    # subtracts reserved free-space headroom, and splits the remainder over
+    # active accounts. See rescs.quota for units and accounting rules.
+    storage_budget_bytes: int = 200 * 1024**3
+    reserved_free_bytes: int = 20 * 1024**3
+    quota_files_fraction: float = 0.6
+    quota_messages_fraction: float = 0.1
+    quota_ai_memory_fraction: float = 0.3
+
     # Object-store backend selection: local (default), memory or s3.
     storage_backend: str = "local"
     s3_endpoint: str = ""
@@ -97,11 +106,24 @@ class Settings(BaseSettings):
         "audit_retention_days",
         "max_ttl_seconds",
         "streaming_threshold_bytes",
+        "storage_budget_bytes",
+        "reserved_free_bytes",
     )
     @classmethod
     def _validate_non_negative(cls, value: int) -> int:
         if value < 0:
             raise ValueError("governance limits must be >= 0 (0 means unlimited)")
+        return value
+
+    @field_validator(
+        "quota_files_fraction",
+        "quota_messages_fraction",
+        "quota_ai_memory_fraction",
+    )
+    @classmethod
+    def _validate_fraction(cls, value: float) -> float:
+        if not 0.0 <= value <= 1.0:
+            raise ValueError("quota area fractions must be between 0 and 1")
         return value
 
     @field_validator("storage_backend")

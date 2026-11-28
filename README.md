@@ -85,6 +85,30 @@ record operations (`POST /api/v1/records/bulk`), per-owner quotas and size
 caps, and a secret-free audit trail (`GET /api/v1/admin/audit`). Details in
 `docs/lifecycle.md` and `docs/quotas.md`.
 
+### Account provisioning and authoritative quota
+
+`rescs.provisioning.StorageProvisioner` creates the three logical areas for an
+account when C.O.R.E. activates it — `user_storage`, `chat_logs` and
+`ai_memory` — idempotently, with a `provision.json` manifest. A missing area is
+repaired without touching data; a failure raises `ProvisioningError` and never
+reports a partial account as ready. The brief mentions four areas but names
+three: RESCS implements the three named namespaces and does not invent a
+fourth.
+
+`rescs.quota` is the authoritative policy layer. All values are **bytes**
+(`GB` = 1024³). It provides:
+
+- a configurable budget minus reserved free-space headroom;
+- equal default shares over active accounts;
+- explicit administrator overrides (applied first; clamping is reported);
+- separate file, message and AI-memory limits;
+- an AI-memory cap of 20 GB per user, reduced to 15 GB at five or more active
+  accounts, further bounded by the available share;
+- thread-safe check-and-commit admission for normal writes, resumable uploads,
+  retries and memory sync (`QuotaManager.reserve`);
+- over-quota reporting that **never deletes data** and blocks growth only;
+- a C.O.R.E. report where unavailable I/O measurements are `null`, not `0`.
+
 Detailed phase-by-phase documentation lives in `docs/`.
 
 ## Installation
@@ -121,6 +145,11 @@ committed.
 | `RESCS_MAX_RECORDS_PER_OWNER` | No | `0` (unlimited) | Per-owner live-record quota |
 | `RESCS_MAX_FILES_PER_OWNER` | No | `0` (unlimited) | Per-owner live-file quota |
 | `RESCS_MAX_BYTES_PER_OWNER` | No | `0` (unlimited) | Per-owner stored-bytes quota |
+| `RESCS_STORAGE_BUDGET_BYTES` | No | `214748364800` (200 GiB) | Total account storage budget |
+| `RESCS_RESERVED_FREE_BYTES` | No | `21474836480` (20 GiB) | Free-space headroom reserved outside account quotas |
+| `RESCS_QUOTA_FILES_FRACTION` | No | `0.6` | Share of an account's allocation for user storage |
+| `RESCS_QUOTA_MESSAGES_FRACTION` | No | `0.1` | Share for inter-device chat logs |
+| `RESCS_QUOTA_AI_MEMORY_FRACTION` | No | `0.3` | Share for AI logs and structured memory |
 | `RESCS_MAX_FILE_SIZE` | No | `0` (unlimited) | Maximum accepted upload bytes |
 | `RESCS_MAX_METADATA_BYTES` | No | `65536` | Maximum serialized metadata bytes |
 | `RESCS_MAX_BULK_BATCH` | No | `100` | Maximum operations per bulk request (1–1000) |
