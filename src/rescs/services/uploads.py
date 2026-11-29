@@ -28,6 +28,7 @@ from rescs.errors import (
 from rescs.etag import file_etag
 from rescs.interfaces.object_store import ObjectStore
 from rescs.interfaces.repository import FileObjectRepository, UploadSessionRepository
+from rescs.quota import QuotaExceeded, QuotaManager, StorageArea
 from rescs.services.audit import AuditService
 
 MIN_CHUNK = 64 * 1024  # 64 KiB
@@ -49,12 +50,14 @@ class UploadService:
         *,
         settings: Settings | None = None,
         audit: AuditService | None = None,
+        quota: QuotaManager | None = None,
     ) -> None:
         self._sessions = sessions
         self._files = files_repo
         self._store = object_store
         self._settings = settings
         self._audit = audit
+        self._quota = quota
         self._locks_guard = threading.Lock()
         self._finalize_locks: dict[str, threading.Lock] = {}
 
@@ -98,7 +101,7 @@ class UploadService:
                     f"owner {owner!r} reached the file limit",
                     details={"owner": owner, "count": count, "max": settings.max_files_per_owner},
                 )
-        if settings.max_bytes_per_owner:
+        if settings.max_bytes_per_owner and self._quota is None:
             used = self._files.bytes_by_owner(owner)
             if used + size > settings.max_bytes_per_owner:
                 raise QuotaExceededError(
@@ -297,6 +300,26 @@ class UploadService:
                     )
                 # Governance before any blob write (no quota bypass via uploads).
                 self._check_finalize_governance(session.owner, session.total_size, session.metadata)
+                if self._quota is not None and session.total_size > 0:
+                    try:
+                        self._quota.reserve(
+                            session.owner, StorageArea.USER_STORAGE, session.total_size
+                        )
+                    except QuotaExceeded as exc:
+                        try:
+                            self._store.delete(file_id)
+                        except Exception:
+                            pass
+                        session.status = "active"
+                        session.updated_at = utcnow()
+                        try:
+                            self._sessions.update(session)
+                        except NotFoundError:
+                            pass
+                        raise QuotaExceededError(
+                            f"owner {session.owner!r} would exceed the storage byte limit",
+                            details=exc.details,
+                        ) from None
                 # Stream chunks -> hash incrementally -> object-store streaming write.
                 digest = hashlib.sha256()
 
@@ -349,6 +372,10 @@ class UploadService:
                 try:
                     created = self._files.create(file_obj)
                 except Exception:
+                    if self._quota is not None and session.total_size > 0:
+                        self._quota.release(
+                            session.owner, StorageArea.USER_STORAGE, session.total_size
+                        )
                     try:
                         self._store.delete(file_id)
                     except Exception:
@@ -363,12 +390,13 @@ class UploadService:
                 # Post-write race guard (mirrors FileService): loser rolls back.
                 settings = self._settings
                 if settings is not None and (
-                    settings.max_files_per_owner or settings.max_bytes_per_owner
+                    settings.max_files_per_owner
+                    or (settings.max_bytes_per_owner and self._quota is None)
                 ):
                     over = False
                     if settings.max_files_per_owner and self._files.count_by_owner(session.owner) > settings.max_files_per_owner:
                         over = True
-                    if not over and settings.max_bytes_per_owner and self._files.bytes_by_owner(session.owner) > settings.max_bytes_per_owner:
+                    if not over and settings.max_bytes_per_owner and self._quota is None and self._files.bytes_by_owner(session.owner) > settings.max_bytes_per_owner:
                         over = True
                     if over:
                         try:

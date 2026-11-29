@@ -194,3 +194,16 @@ and `CHANGELOG.md` for per-phase notes.
 ## License
 
 Proprietary — all rights reserved (no LICENSE file; MIT provisional claim removed 2026-09-24).
+
+
+## Quota activation and CORE reporting
+
+Set `RESCS_QUOTA_ACCOUNTS` to the comma-separated account ids that share the
+storage budget. When set, one `QuotaManager` governs byte admission for direct
+writes and resumable uploads. Leave it empty to keep only the legacy
+`max_bytes_per_owner` limit.
+
+Set `RESCS_CORE_URL`, `RESCS_CORE_REPORT_KEY` and (optionally)
+`RESCS_CORE_REPORT_INTERVAL_SECONDS` (minimum 5) to push the versioned capacity
+report to CORE. CORE stores the latest snapshot and shows it to owners; it is
+never a member-visible surface.

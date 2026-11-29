@@ -40,6 +40,7 @@ from rescs.etag import file_etag
 from rescs.interfaces.object_store import ObjectStore
 from rescs.interfaces.repository import FileObjectRepository
 from rescs.logging import get_logger
+from rescs.quota import QuotaExceeded, QuotaManager, StorageArea
 from rescs.schemas.file_object import FileObjectCreate
 from rescs.services.audit import AuditService
 from rescs.services.expiry import resolve_expiry
@@ -58,11 +59,39 @@ class FileService:
         *,
         settings: Settings | None = None,
         audit: AuditService | None = None,
+        quota: QuotaManager | None = None,
     ) -> None:
         self._repo = repository
         self._store = object_store
         self._settings = settings
         self._audit = audit
+        self._quota = quota
+        if quota is not None:
+            self._sync_quota()
+
+    def _sync_quota(self) -> None:
+        """Seed authoritative usage from committed metadata rows."""
+        assert self._quota is not None
+        for account in self._quota.policy.active_accounts:
+            self._quota.set_usage(
+                account, StorageArea.USER_STORAGE, self._repo.bytes_by_owner(account)
+            )
+
+    def _reserve(self, owner: str, size: int) -> None:
+        if self._quota is None or size <= 0:
+            return
+        try:
+            self._quota.reserve(owner, StorageArea.USER_STORAGE, size)
+        except QuotaExceeded as exc:
+            raise QuotaExceededError(
+                f"owner {owner!r} would exceed the storage byte limit",
+                details=exc.details,
+            ) from None
+
+    def _release(self, owner: str, size: int) -> None:
+        if self._quota is None or size <= 0:
+            return
+        self._quota.release(owner, StorageArea.USER_STORAGE, size)
 
     @property
     def object_store(self) -> ObjectStore:
@@ -115,7 +144,7 @@ class FileService:
                     f"owner {owner!r} reached the file limit",
                     details={"owner": owner, "count": count, "max": settings.max_files_per_owner},
                 )
-        if settings.max_bytes_per_owner:
+        if settings.max_bytes_per_owner and self._quota is None:
             used = self._repo.bytes_by_owner(owner)
             if used + size > settings.max_bytes_per_owner:
                 raise QuotaExceededError(
@@ -151,7 +180,7 @@ class FileService:
             if count > self._settings.max_files_per_owner:
                 over = True
                 details.update({"count": count, "max": self._settings.max_files_per_owner})
-        if not over and self._settings.max_bytes_per_owner:
+        if not over and self._settings.max_bytes_per_owner and self._quota is None:
             used = self._repo.bytes_by_owner(owner)
             if used > self._settings.max_bytes_per_owner:
                 over = True
@@ -199,13 +228,18 @@ class FileService:
                     else:
                         return existing
             self._check_governance(payload.owner, len(data), payload.metadata)
+            self._reserve(payload.owner, len(data))
 
             digest = hashlib.sha256(data).hexdigest()
             size = len(data)
             now = utcnow()
             file_id = str(uuid.uuid4())
 
-            self._store.put(file_id, data)
+            try:
+                self._store.put(file_id, data)
+            except Exception:
+                self._release(payload.owner, len(data))
+                raise
 
             file_object = FileObjectData(
                 id=file_id,
@@ -228,6 +262,7 @@ class FileService:
                 created = self._repo.create(file_object)
             except Exception:
                 self._store.delete(file_id)
+                self._release(payload.owner, len(data))
                 raise
             self._enforce_post_write_quota(payload.owner, created.id)
             self._audited("file.upload", created)
@@ -252,6 +287,7 @@ class FileService:
         file_id = str(uuid.uuid4())
         digest = hashlib.sha256()
         size = 0
+        reserved = False
         max_size = self._settings.max_file_size if self._settings else 0
         try:
             tags = normalize_tags(payload.tags)
@@ -296,6 +332,8 @@ class FileService:
             self._store.put_stream(file_id, _bounded())
             # Governance (quotas/metadata) after size is known; cleanup on deny.
             self._check_governance(payload.owner, size, payload.metadata)
+            self._reserve(payload.owner, size)
+            reserved = True
             now = utcnow()
             hex_digest = digest.hexdigest()
             file_object = FileObjectData(
@@ -319,11 +357,14 @@ class FileService:
                 created = self._repo.create(file_object)
             except Exception:
                 self._store.delete(file_id)
+                self._release(payload.owner, size)
                 raise
             self._enforce_post_write_quota(payload.owner, created.id)
             self._audited("file.upload", created)
             return created
         except Exception as exc:
+            if reserved:
+                self._release(payload.owner, size)
             try:
                 self._store.delete(file_id)
             except Exception:
@@ -446,6 +487,7 @@ class FileService:
                 deleted_by=actor,
             )
             self._repo.update(tombstone)
+            self._release(tombstone.owner, tombstone.size)
             self._audited("file.delete", tombstone)
         except Exception as exc:
             self._audited("file.delete", target, exc)
@@ -502,7 +544,12 @@ class FileService:
                 deleted_at=None,
                 deleted_by=None,
             )
-            result = self._repo.update(restored)
+            self._reserve(restored.owner, restored.size)
+            try:
+                result = self._repo.update(restored)
+            except Exception:
+                self._release(restored.owner, restored.size)
+                raise
             self._audited("file.restore", result)
             return result
         except Exception as exc:
@@ -532,6 +579,8 @@ class FileService:
                     },
                 )
             self._purge_row(existing)
+            if existing.deleted_at is None:
+                self._release(existing.owner, existing.size)
             self._audited("file.purge", existing)
         except Exception as exc:
             self._audited("file.purge", target, exc)

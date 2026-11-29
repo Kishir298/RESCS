@@ -20,7 +20,7 @@ from rescs.db.bootstrap import Database, bootstrap_database
 from rescs.health import HealthService
 from rescs.logging import configure_logging, get_logger
 from rescs.observability import ObservabilityMiddleware
-from rescs.services.factory import Services, build_services
+from rescs.services.factory import Services, build_quota, build_services
 
 logger = get_logger(__name__)
 
@@ -44,13 +44,30 @@ def create_app(
         from rescs.mounts import check_mount
         check_mount(settings)
         database: Database = bootstrap_database(settings)
+        accounts = [
+            account.strip()
+            for account in settings.quota_accounts.split(",")
+            if account.strip()
+        ]
+        quota = build_quota(settings, accounts) if accounts else None
         services: Services = build_services(
             database=database,
             storage_dir=settings.storage_dir,
             settings=settings,
+            quota=quota,
         )
         app.state.database = database
         app.state.services = services
+        app.state.quota = quota
+        reporter = None
+        if quota is not None and settings.core_url and settings.core_report_key:
+            from rescs.core_report import CoreReporter
+
+            reporter = CoreReporter(
+                quota, settings.core_url, settings.core_report_key
+            )
+            reporter.start(settings.core_report_interval_seconds)
+        app.state.core_reporter = reporter
         register_health_checks(app)
         logger.info(
             "connected to %s database, schema %s",
@@ -60,6 +77,8 @@ def create_app(
         try:
             yield
         finally:
+            if reporter is not None:
+                reporter.stop()
             database.engine.dispose()
             logger.info("%s stopped", settings.app_name)
 

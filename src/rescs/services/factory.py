@@ -9,11 +9,17 @@ repositories or stores itself.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from rescs.config import Settings
 from rescs.db.bootstrap import Database
 from rescs.interfaces.object_store import ObjectStore
+from rescs.quota import (
+    QuotaManager,
+    QuotaOverride,
+    build_policy,
+)
 from rescs.repositories.memory import (
     InMemoryAuditRepository,
     InMemoryFileObjectRepository,
@@ -57,6 +63,7 @@ def build_services(
     object_store: ObjectStore | None = None,
     storage_dir: str | os.PathLike[str] | None = None,
     settings: Settings | None = None,
+    quota: QuotaManager | None = None,
 ) -> Services:
     """Build the service layer.
 
@@ -90,6 +97,7 @@ def build_services(
             store,
             settings=settings,
             audit=shared_audit,
+            quota=quota,
         )
         uploads = UploadService(
             InMemoryUploadSessionRepository(),
@@ -97,6 +105,7 @@ def build_services(
             store,
             settings=settings,
             audit=shared_audit,
+            quota=quota,
         )
         audit = shared_audit
     else:
@@ -116,6 +125,7 @@ def build_services(
             object_store,
             settings=settings,
             audit=audit_service,
+            quota=quota,
         )
         uploads = UploadService(
             SQLAlchemyUploadSessionRepository(database.session_factory),
@@ -123,6 +133,31 @@ def build_services(
             object_store,
             settings=settings,
             audit=audit_service,
+            quota=quota,
         )
         audit = audit_service
     return Services(records=records, files=files, audit=audit, uploads=uploads)
+
+
+def build_quota(
+    settings: Settings,
+    active_accounts: Iterable[str],
+    *,
+    overrides: Mapping[str, QuotaOverride] | None = None,
+) -> QuotaManager:
+    """Build the single authoritative quota manager for a running RESCS.
+
+    Callers pass the currently active account ids; rebuild the manager (or
+    call :meth:`QuotaManager.refresh`) when that set changes.  The manager
+    owns byte admission for the file and upload services.
+    """
+    policy = build_policy(
+        active_accounts,
+        total_budget_bytes=settings.storage_budget_bytes,
+        reserved_free_bytes=settings.reserved_free_bytes,
+        overrides=overrides,
+        files_fraction=settings.quota_files_fraction,
+        messages_fraction=settings.quota_messages_fraction,
+        ai_memory_fraction=settings.quota_ai_memory_fraction,
+    )
+    return QuotaManager(policy)

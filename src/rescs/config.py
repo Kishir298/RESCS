@@ -63,6 +63,16 @@ class Settings(BaseSettings):
     quota_files_fraction: float = 0.6
     quota_messages_fraction: float = 0.1
     quota_ai_memory_fraction: float = 0.3
+    # Comma-separated account ids that share the storage budget. Empty keeps
+    # per-owner byte limits only (legacy behaviour) and disables the quota
+    # manager; see rescs.quota for allocation rules.
+    quota_accounts: str = ""
+
+    # Optional service-to-service capacity reporting to C.O.R.E. Both values
+    # are required to enable it; RESCS never reports without a shared key.
+    core_url: str = ""
+    core_report_key: str = ""
+    core_report_interval_seconds: int = 60
 
     # Object-store backend selection: local (default), memory or s3.
     storage_backend: str = "local"
@@ -131,6 +141,13 @@ class Settings(BaseSettings):
     def _validate_backend(cls, value: str) -> str:
         if value not in {"local", "s3", "memory"}:
             raise ValueError("RESCS_STORAGE_BACKEND must be local, s3, or memory")
+        return value
+
+    @field_validator("core_report_interval_seconds")
+    @classmethod
+    def _validate_report_interval(cls, value: int) -> int:
+        if value < 5:
+            raise ValueError("RESCS_CORE_REPORT_INTERVAL_SECONDS must be >= 5")
         return value
 
     @field_validator("max_bulk_batch")
